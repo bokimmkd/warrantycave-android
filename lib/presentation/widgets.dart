@@ -156,9 +156,15 @@ class BrandMark extends StatelessWidget {
 }
 
 class SectionTitle extends StatelessWidget {
-  const SectionTitle(this.title, {super.key, this.action});
+  const SectionTitle(
+    this.title, {
+    super.key,
+    this.action,
+    this.preferInlineAction = false,
+  });
   final String title;
   final Widget? action;
+  final bool preferInlineAction;
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
@@ -170,10 +176,12 @@ class SectionTitle extends StatelessWidget {
           color: Theme.of(context).colorScheme.onSurface,
         ),
       );
-      if (action != null &&
-          (MediaQuery.boldTextOf(context) ||
-              MediaQuery.textScalerOf(context).scale(14) > 18) &&
-          constraints.maxWidth < 390) {
+      final largeText = MediaQuery.textScalerOf(context).scale(14) > 18;
+      final boldText = MediaQuery.boldTextOf(context);
+      final stackedAction =
+          (largeText && constraints.maxWidth < 390) ||
+          (boldText && constraints.maxWidth < (preferInlineAction ? 340 : 390));
+      if (action != null && stackedAction) {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

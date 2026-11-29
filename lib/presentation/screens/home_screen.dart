@@ -167,6 +167,7 @@ class _HomeScreenState extends State<HomeScreen>
               query.isEmpty
                   ? context.l10n.text('recentlyAdded')
                   : context.l10n.text('searchResults'),
+              preferInlineAction: true,
               action: TextButton(
                 onPressed: widget.onSeeAll,
                 child: Text(context.l10n.text('seeAll')),

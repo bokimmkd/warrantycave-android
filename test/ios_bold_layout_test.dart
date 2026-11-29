@@ -49,6 +49,40 @@ void main() {
     expect(searches, 1);
   });
 
+  testWidgets('Bold Text keeps the Home section action beside its heading', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildTheme().copyWith(platform: TargetPlatform.iOS),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(boldText: true),
+          child: child!,
+        ),
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 350,
+              child: SectionTitle(
+                'Recently added',
+                preferInlineAction: true,
+                action: TextButton(
+                  onPressed: () {},
+                  child: const Text('See all'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    final heading = tester.getRect(find.text('Recently added'));
+    final action = tester.getRect(find.text('See all'));
+    expect(action.center.dy, closeTo(heading.center.dy, 1));
+    expect(tester.takeException(), isNull);
+  });
+
   for (final width in [320.0, 390.0]) {
     testWidgets('iOS Bold Text preserves content at width $width', (
       tester,

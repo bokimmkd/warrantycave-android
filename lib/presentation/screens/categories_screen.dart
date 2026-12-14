@@ -91,7 +91,12 @@ class CategoriesScreen extends StatelessWidget {
         FilledButton.icon(onPressed: app.accountActionBusy ? null : () => editCategory(context),
           icon: const Icon(Icons.add), label: Text(context.l10n.text('addCategory'))),
         const SizedBox(height: 12),
-        for (final id in ids) Card(child: ListTile(
+        for (final id in ids) Card(margin: EdgeInsets.zero, child: ListTile(
+          minTileHeight: 48,
+          minVerticalPadding: 2,
+          minLeadingWidth: 24,
+          horizontalTitleGap: 12,
+          contentPadding: const EdgeInsetsDirectional.only(start: 14, end: 4),
           leading: Icon(iconForType(id)),
           title: Text(context.l10n.productLabel(id, app.settings)),
           onTap: app.accountActionBusy ? null : () => editCategory(context, id: id),

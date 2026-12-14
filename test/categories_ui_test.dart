@@ -55,6 +55,10 @@ void main() {
         final l = AppLocalizations(appLocale(code));
         expect(find.text(l.text('manageCategories')), findsOneWidget);
         expect(find.text(l.productLabel('Phone')), findsOneWidget);
+        final row = find.widgetWithText(ListTile, l.productLabel('Phone'));
+        expect(tester.getSize(row).height, inInclusiveRange(48, 50));
+        final menu = find.descendant(of: row, matching: find.byType(PopupMenuButton<String>));
+        expect(tester.getSize(menu).shortestSide, greaterThanOrEqualTo(48));
         expect(tester.takeException(), isNull);
         if (Platform.environment['CAPTURE_UI'] == 'true' && ['it','de','pl'].contains(code)) {
           await expectLater(find.byKey(const Key('categoryCapture')),

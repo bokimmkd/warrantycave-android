@@ -155,6 +155,7 @@ class WarrantyItem {
     this.isExtendedWarranty = false,
     this.reminderDays,
     this.createdOnPlan = PlanTier.free,
+    this.syncRevision,
   });
 
   final String id;
@@ -183,6 +184,7 @@ class WarrantyItem {
   /// default to Free when their original plan cannot be reconstructed; the
   /// current plan limit and archive rules still apply to them.
   final PlanTier createdOnPlan;
+  final String? syncRevision;
   /// Null inherits the user's global reminders; an empty list disables them
   /// for this item. Existing saved warranties continue using global settings.
   final List<int>? reminderDays;
@@ -198,13 +200,13 @@ class WarrantyItem {
     final today = dateOnly(now ?? DateTime.now());
     final expiry = dateOnly(expiryDate);
     if (expiry.isBefore(today)) return WarrantyStatus.expired;
-    return expiry.difference(today).inDays <= thresholdDays
+    return calendarDays(expiry, today) <= thresholdDays
         ? WarrantyStatus.expiringSoon
         : WarrantyStatus.active;
   }
 
   int remainingDays({DateTime? now}) =>
-      dateOnly(expiryDate).difference(dateOnly(now ?? DateTime.now())).inDays;
+      calendarDays(expiryDate, now ?? DateTime.now());
 
   /// Expired warranties remain in the plan for two full calendar days after
   /// expiry so a mistaken date can still be corrected. On day three they
@@ -243,11 +245,13 @@ class WarrantyItem {
     'warrantyPhotos': warrantyPhotos,
     'isExtendedWarranty': isExtendedWarranty,
     'createdOnPlan': createdOnPlan.name,
+    if (syncRevision != null) 'syncRevision': syncRevision,
     if (reminderDays != null) 'reminderDays': reminderDays,
   };
 
   factory WarrantyItem.fromJson(Map<String, dynamic> json) => WarrantyItem(
     id: json['id'] as String,
+    syncRevision: json['syncRevision'] as String?,
     productType: json['productType'] as String,
     productName: json['productName'] as String,
     brand: json['brand'] as String? ?? '',
@@ -286,6 +290,11 @@ class WarrantyItem {
   );
 }
 
+// Compare civil dates without counting 23- or 25-hour days.
+int calendarDays(DateTime end, DateTime start) =>
+    DateTime.utc(end.year, end.month, end.day)
+        .difference(DateTime.utc(start.year, start.month, start.day)).inDays;
+
 DateTime dateOnly(DateTime date) => DateTime(date.year, date.month, date.day);
 
 DateTime addMonthsClamped(DateTime date, int months) {
@@ -322,6 +331,7 @@ class AppSettings {
     this.referralPlusUntil,
     this.nextBillingAt,
     this.pendingCloudDeletionIds = const [],
+    this.syncedWarrantyIds = const [],
     this.categories = const {},
   });
 
@@ -351,6 +361,9 @@ class AppSettings {
   /// Local deletions made while cloud sync is unavailable. Apply these before
   /// downloading cloud records again so a deleted warranty cannot reappear.
   final List<String> pendingCloudDeletionIds;
+  // Device-local, per account. Anything without an acknowledgement must
+  // survive a remote refresh, including guest imports and pre-v56 records.
+  final List<String> syncedWarrantyIds;
   final Map<String, CategoryEntry> categories;
 
   AppSettings copyWith({
@@ -380,6 +393,7 @@ class AppSettings {
     DateTime? nextBillingAt,
     bool updateSubscriptionDates = false,
     List<String>? pendingCloudDeletionIds,
+    List<String>? syncedWarrantyIds,
     Map<String, CategoryEntry>? categories,
   }) => AppSettings(
     onboardingComplete: onboardingComplete ?? this.onboardingComplete,
@@ -407,6 +421,7 @@ class AppSettings {
     referralPlusUntil: updateSubscriptionDates ? referralPlusUntil : referralPlusUntil ?? this.referralPlusUntil,
     nextBillingAt: updateSubscriptionDates ? nextBillingAt : nextBillingAt ?? this.nextBillingAt,
     pendingCloudDeletionIds: pendingCloudDeletionIds ?? this.pendingCloudDeletionIds,
+    syncedWarrantyIds: syncedWarrantyIds ?? this.syncedWarrantyIds,
     categories: categories ?? this.categories,
   );
 
@@ -435,6 +450,7 @@ class AppSettings {
     'referralPlusUntil': referralPlusUntil?.toIso8601String(),
     'nextBillingAt': nextBillingAt?.toIso8601String(),
     'pendingCloudDeletionIds': pendingCloudDeletionIds,
+    'syncedWarrantyIds': syncedWarrantyIds,
     'categories': encodeCategories(categories),
   };
 
@@ -470,6 +486,7 @@ class AppSettings {
     referralPlusUntil: DateTime.tryParse(json['referralPlusUntil'] as String? ?? ''),
     nextBillingAt: DateTime.tryParse(json['nextBillingAt'] as String? ?? ''),
     categories: decodeCategories(json['categories']),
+    syncedWarrantyIds: List<String>.from(json['syncedWarrantyIds'] as List? ?? const []),
     pendingCloudDeletionIds: List<String>.from(
       json['pendingCloudDeletionIds'] as List? ?? const [],
     ),

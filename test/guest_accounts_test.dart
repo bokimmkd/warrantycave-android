@@ -30,7 +30,12 @@ class Cloud extends Fake implements FirebaseCloudService {
   Completer<void>? gate;
   @override Future<void> registerReferralSignup({required String uid,
     required String ownCode, required String invitedByCode, required String email}) async {}
-  @override Future<void> saveItem(String uid, WarrantyItem item) async {}
+  // An acknowledged upload must still be present on a later login.
+  final records = <String, Map<String, WarrantyItem>>{};
+  @override Future<void> saveItem(String uid, WarrantyItem item) async {
+    if (offline) throw StateError('offline');
+    (records[uid] ??= {})[item.id] = item;
+  }
   @override Future<EntitlementResult> getEntitlements() async {
     await gate?.future;
     if (offline) throw StateError('offline');
@@ -38,7 +43,9 @@ class Cloud extends Fake implements FirebaseCloudService {
   }
   @override Future<CloudBootstrapResult> bootstrap(String uid, List<WarrantyItem> local, AppSettings settings) async {
     if (offline) throw StateError('offline');
-    return CloudBootstrapResult(mergeAccountWarranties(local, [item('cloud-$uid')], []), settings);
+    for (final value in local) { await saveItem(uid, value); }
+    return CloudBootstrapResult(mergeAccountWarranties(
+      [], [item('cloud-$uid'), ...?records[uid]?.values], settings.pendingCloudDeletionIds), settings);
   }
 }
 class Notifications extends Fake implements NotificationService {
@@ -72,6 +79,7 @@ void main() {
     await app.upsert(item('guest'));
     await app.signIn('A@test.com', 'password');
     expect(app.effectivePlan, PlanTier.basic);
+    expect(cloud.records['A']?.keys, contains('guest'));
     expect(app.items.map((e) => e.id), unorderedEquals(['guest','cloud-A']));
     await app.signOut();
     expect(app.items, isEmpty); expect(app.effectivePlan, PlanTier.free);

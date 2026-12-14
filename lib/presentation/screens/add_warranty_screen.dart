@@ -13,6 +13,22 @@ import 'item_detail_screen.dart';
 import 'serial_scanner_screen.dart';
 import 'upgrade_screen.dart';
 
+// Accept a decimal comma or point and explicitly grouped prices from receipts.
+// Ambiguous or malformed input stays in the form for correction.
+double? parsePurchasePrice(String input) {
+  var s = input.trim();
+  if (RegExp(r'^\d{1,3}(?:\.\d{3})+,\d{1,2}$').hasMatch(s)) {
+    s = s.replaceAll('.', '');
+  } else if (RegExp(r'^\d{1,3}(?:,\d{3})+\.\d{1,2}$').hasMatch(s)) {
+    s = s.replaceAll(',', '');
+  } else if (RegExp(r'^\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?$').hasMatch(s)) {
+    s = s.replaceAll(RegExp(r'\s'), '');
+  }
+  if (!RegExp(r'^\d+(?:[.,]\d{1,2})?$').hasMatch(s)) return null;
+  final result = double.tryParse(s.replaceAll(',', '.'));
+  return result != null && result.isFinite ? result : null;
+}
+
 class AddWarrantyScreen extends StatefulWidget {
   const AddWarrantyScreen({
     super.key,
@@ -129,9 +145,9 @@ class _AddWarrantyScreenState extends State<AddWarrantyScreen> {
   Future<void> pickDate(bool purchase) async {
     final value = await showDatePicker(
       context: context,
-      initialDate: purchase ? purchaseDate : expiryDate,
-      firstDate: DateTime(1980),
-      lastDate: DateTime(2150),
+      initialDate: purchase || expiryDate.isBefore(purchaseDate) ? purchaseDate : expiryDate,
+      firstDate: purchase ? DateTime(1980) : purchaseDate,
+      lastDate: expiryDate.isAfter(DateTime(2150)) ? expiryDate : DateTime(2150),
     );
     if (value != null)
       setState(() {
@@ -147,7 +163,7 @@ class _AddWarrantyScreenState extends State<AddWarrantyScreen> {
 
   Future<void> scanSerialNumber() async {
     final app = context.read<AppController>();
-    if (!app.settings.plan.hasBarcodeScanner) {
+    if (!app.effectivePlan.hasBarcodeScanner) {
       await AppBottomSheets.show<void>(
         context,
         title: context.l10n.text('scanSerial'),
@@ -581,13 +597,25 @@ class _AddWarrantyScreenState extends State<AddWarrantyScreen> {
   }
 
   Future<void> save() async {
-    if (!formKey.currentState!.validate() || productType == null) {
+    if (saving) return;
+    // ListView disposes distant fields. Check the draft even when the
+    // corresponding validator is currently off screen.
+    if (productType == null || name.text.trim().isEmpty || !formKey.currentState!.validate()) {
       AppSnackbars.error(
         context,
         productType == null
             ? context.l10n.text('chooseTypeContinue')
-            : context.l10n.text('checkRequiredFields'),
+            : context.l10n.text('productNameRequiredError'),
       );
+      return;
+    }
+    if (dateOnly(expiryDate).isBefore(dateOnly(purchaseDate))) {
+      AppSnackbars.error(context, context.l10n.text('expiryBeforePurchase'));
+      return;
+    }
+    final amount = parsePurchasePrice(price.text);
+    if (price.text.trim().isNotEmpty && amount == null) {
+      AppSnackbars.error(context, context.l10n.text('invalidPrice'));
       return;
     }
     setState(() => saving = true);
@@ -603,7 +631,7 @@ class _AddWarrantyScreenState extends State<AddWarrantyScreen> {
       servicePhone: servicePhone.text.trim(),
       serviceEmail: serviceEmail.text.trim(),
       location: location,
-      purchasePrice: double.tryParse(price.text.replaceAll(',', '.')),
+      purchasePrice: amount,
       currency: currency,
       notes: notes.text.trim(),
       productPhoto: productPhoto,
@@ -619,14 +647,17 @@ class _AddWarrantyScreenState extends State<AddWarrantyScreen> {
       warrantyPhotos: warranties,
     );
     try {
-      await context.read<AppController>().upsert(value);
+      final app = context.read<AppController>();
+      await app.upsert(value);
       if (mounted) {
         await AppDialogs.message(
           context,
           title: widget.existing == null
               ? context.l10n.text('warrantySaved')
               : context.l10n.text('warrantyUpdated'),
-          message: context.l10n.text('savedSafe'),
+          message: app.effectivePlan.hasCloud && !app.settings.syncedWarrantyIds.contains(value.id)
+              ? context.l10n.text('syncPending')
+              : context.l10n.text('savedSafe'),
           buttonLabel: context.l10n.text('viewItem'),
         );
         if (mounted)
@@ -755,7 +786,7 @@ class _AddWarrantyScreenState extends State<AddWarrantyScreen> {
                 tooltip: context.l10n.text('scanSerial'),
                 onPressed: scanSerialNumber,
                 icon: Icon(
-                  context.watch<AppController>().settings.plan.hasBarcodeScanner
+                  context.watch<AppController>().effectivePlan.hasBarcodeScanner
                       ? Icons.qr_code_scanner_rounded
                       : Icons.lock_outline_rounded,
                   color: caveBlue,

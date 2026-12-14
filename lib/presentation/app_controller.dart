@@ -39,7 +39,6 @@ class AppController extends ChangeNotifier {
   final UsageAnalytics? analytics;
   final PlayReview? reviews;
   final Set<String> _committedWarrantyIds = {};
-  final Set<String> _pendingCreationIds = {};
   bool deferredServicesReady = false;
   bool _disposed = false;
   final _uuid = const Uuid();
@@ -59,7 +58,31 @@ class AppController extends ChangeNotifier {
   int _backgroundOperations = 0;
   bool get accountActionBusy => accountBusy || cloudSyncing || billingBusy || smartScanBusy || _localWrites > 0 || _backgroundOperations > 0;
 
-  bool cloudSyncing = false;
+  int _cloudOperations = 0;
+  bool get cloudSyncing => _cloudOperations > 0;
+  int _generation = 0;
+  Future<void> _writeTail = Future<void>.value();
+
+  // Serialize local mutations and upload acknowledgements. A remote read
+  // may run in parallel but must not commit across a newer local mutation.
+  Future<T> _serialized<T>(Future<T> Function() operation) {
+    final task = _writeTail.then((_) => operation());
+    _writeTail = task.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return task;
+  }
+
+  Future<T> _mutate<T>(Future<T> Function() operation) async {
+    if (accountBusy || loadError != null) throw StateError('account-busy');
+    _localWrites++;
+    _generation++;
+    try {
+      return await _serialized(operation);
+    } finally {
+      _localWrites--;
+      notifyListeners();
+    }
+  }
+
   bool _cloudBootstrapPending = true;
   DateTime? lastCloudSync;
   String? loadError;
@@ -174,7 +197,10 @@ class AppController extends ChangeNotifier {
     notifyListeners();
     bool launched;
     try {
-      launched = await subscriptions.purchase(tier, currentPlan: settings.plan);
+      // Promotional access alone does not imply an owned Play subscription.
+      final paid = settings.paidExpiresAt?.isAfter(DateTime.now()) ?? false;
+      launched = await subscriptions.purchase(tier,
+          currentPlan: paid ? effectivePlan : PlanTier.free);
     } catch (error) {
       billingBusy = false;
       billingError = error.toString();
@@ -279,27 +305,23 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> upsert(WarrantyItem item) async {
-    if (accountBusy || loadError != null) throw StateError('account-busy');
-    _localWrites++;
-    try { return await _upsert(item); } finally { _localWrites--; notifyListeners(); }
-  }
+  Future<void> upsert(WarrantyItem item) => _mutate(() => _upsert(item));
 
   Future<void> _upsert(WarrantyItem item) async {
     item = normalizeItemCategory(item, settings);
     final index = items.indexWhere((entry) => entry.id == item.id);
-    // Existing imports/edits are not new local creates. Preserve a failed
-    // first save's eligibility for its successful retry.
-    if (index >= 0 && !_pendingCreationIds.contains(item.id))
-      _committedWarrantyIds.add(item.id);
+    final updated = [...items];
+    if (signedIn) {
+      item = WarrantyItem.fromJson({...item.toJson(), 'syncRevision': _uuid.v4()});
+    }
+    if (index >= 0) _committedWarrantyIds.add(item.id);
     final removedPhotos = <String>[];
     if (index < 0) {
       if (!canAdd) throw StateError('plan_limit');
       if (item.createdOnPlan != effectivePlan) {
         throw StateError('plan_changed');
       }
-      _pendingCreationIds.add(item.id);
-      items = [...items, item];
+      updated.add(item);
     } else {
       final previous = items[index];
       if (!canEditItem(previous)) throw StateError('plan_edit_locked');
@@ -319,23 +341,39 @@ class AppController extends ChangeNotifier {
           ].contains(path),
         ),
       );
-      items = [...items]..[index] = item;
+      updated[index] = item;
     }
-    await _persist();
+    final draft = settings.copyWith(
+      syncedWarrantyIds: settings.syncedWarrantyIds.where((id) => id != item.id).toList(),
+    );
+    await storage.save(updated, draft);
+    items = updated;
+    settings = draft;
+    notifyListeners();
     if (_committedWarrantyIds.add(item.id)) {
       unawaited(analytics?.warrantyCreated() ?? Future<void>.value());
     }
-    _pendingCreationIds.remove(item.id);
-    for (final path in removedPhotos) await photos.delete(path);
-    await notifications.scheduleFor(item, settings);
-    await _cloudAction(() => cloud!.saveItem(user!.uid, item));
+    try {
+      for (final path in removedPhotos) { await photos.delete(path); }
+    } catch (error) { debugPrint('Deferred photo cleanup failed: $error'); }
+    try {
+      await notifications.scheduleFor(item, settings);
+    } catch (error) { debugPrint('Reminder setup failed: $error'); }
+    await _cloudAction(() async {
+      await cloud!.saveItem(user!.uid, item);
+      await _acknowledge([item.id]);
+    });
   }
 
-  Future<bool> delete(WarrantyItem item) async {
-    if (accountBusy || loadError != null) throw StateError('account-busy');
-    _localWrites++;
-    try { return await _delete(item); } finally { _localWrites--; notifyListeners(); }
+  Future<void> _acknowledge(Iterable<String> ids) async {
+    final next = settings.copyWith(
+      syncedWarrantyIds: {...settings.syncedWarrantyIds, ...ids}.toList(),
+    );
+    await storage.save(items, next);
+    settings = next;
   }
+
+  Future<bool> delete(WarrantyItem item) => _mutate(() => _delete(item));
 
   Future<bool> _delete(WarrantyItem item) async {
     // For cloud-backed plans, delete the remote record first. Removing the
@@ -343,7 +381,7 @@ class AppController extends ChangeNotifier {
     // allows the next refresh to download the item again.
     if (signedIn && emailVerified && cloud != null && effectivePlan.hasCloud) {
       cloudError = null;
-      cloudSyncing = true;
+      _cloudOperations++;
       notifyListeners();
       try {
         await cloud!.deleteItem(user!.uid, item.id);
@@ -352,27 +390,31 @@ class AppController extends ChangeNotifier {
         cloudError = error.toString();
         return false;
       } finally {
-        cloudSyncing = false;
+        _cloudOperations--;
         notifyListeners();
       }
     }
-    items = items.where((entry) => entry.id != item.id).toList();
-    if (signedIn &&
-        settings.cloudOwnerUid == user!.uid &&
-        !effectivePlan.hasCloud &&
-        !settings.pendingCloudDeletionIds.contains(item.id)) {
-      settings = settings.copyWith(
-        pendingCloudDeletionIds: [...settings.pendingCloudDeletionIds, item.id],
-      );
+    final updated = items.where((entry) => entry.id != item.id).toList();
+    final pending = {...settings.pendingCloudDeletionIds};
+    if (signedIn && settings.cloudOwnerUid == user!.uid && !effectivePlan.hasCloud) {
+      pending.add(item.id);
     }
-    await notifications.cancelFor(item.id);
+    final next = settings.copyWith(
+      pendingCloudDeletionIds: pending.toList(),
+      syncedWarrantyIds: settings.syncedWarrantyIds.where((id) => id != item.id).toList(),
+    );
+    await storage.save(updated, next);
+    items = updated;
+    settings = next;
+    try { await notifications.cancelFor(item.id); }
+    catch (error) { debugPrint('Reminder removal failed: $error'); }
     for (final path in [
       if (item.productPhoto != null) item.productPhoto!,
       ...item.receiptPhotos,
       ...item.warrantyPhotos,
     ])
-      await photos.delete(path);
-    await _persist();
+      try { await photos.delete(path); }
+      catch (error) { debugPrint('Photo cleanup failed: $error'); }
     return true;
   }
 
@@ -382,15 +424,17 @@ class AppController extends ChangeNotifier {
     required ImageSource source,
   }) => photos.capture(source, itemId, kind);
 
-  Future<void> updateSettings(AppSettings value) async {
-    if (accountBusy || loadError != null) throw StateError('account-busy');
-    _localWrites++;
-    try { return await _updateSettings(value); } finally { _localWrites--; notifyListeners(); }
-  }
+  Future<void> updateSettings(AppSettings value) =>
+      _mutate(() => _updateSettings(value));
 
   Future<void> _updateSettings(AppSettings value) async {
-    settings = value;
-    await _persist();
+    final next = value.copyWith(
+      syncedWarrantyIds: settings.syncedWarrantyIds,
+      pendingCloudDeletionIds: settings.pendingCloudDeletionIds,
+    );
+    await storage.save(items, next);
+    settings = next;
+    notifyListeners();
     for (final item in items) await notifications.scheduleFor(item, settings);
     await _cloudAction(() => cloud!.saveProfile(user!.uid, settings));
   }
@@ -409,20 +453,21 @@ class AppController extends ChangeNotifier {
         throw const FormatException('category-replacement');
       }
     }
-    _localWrites++;
-    notifyListeners();
-    try {
+    return _mutate(() async {
       final latest = settings.categories.values.fold<int>(0, (n, e) {
         final stamp = int.tryParse(e.revision.split(':').first) ?? 0;
         return stamp > n ? stamp : n;
       });
       final now = DateTime.now().microsecondsSinceEpoch;
       final revision = '${(now > latest ? now : latest + 1).toString().padLeft(20, '0')}:${_uuid.v4()}';
-      final next = settings.copyWith(categories: {...settings.categories,
+      var next = settings.copyWith(categories: {...settings.categories,
         key: CategoryEntry(name: label, revision: revision, replacement: replacement),
       });
       final updated = items.map((e) => normalizeItemCategory(e, next)).toList();
       final changed = updated.where((e) => items.any((old) => old.id == e.id && old.productType != e.productType)).toList();
+      final changedIds = changed.map((e) => e.id).toSet();
+      next = next.copyWith(syncedWarrantyIds:
+          next.syncedWarrantyIds.where((id) => !changedIds.contains(id)).toList());
       await storage.save(updated, next);
       items = updated;
       settings = next;
@@ -430,11 +475,12 @@ class AppController extends ChangeNotifier {
       await _cloudAction(() async {
         await cloud!.saveProfile(user!.uid, settings);
         for (final item in changed) { await cloud!.saveItem(user!.uid, item); }
+        if (changedIds.isNotEmpty) await _acknowledge(changedIds);
       });
       // An offline metadata edit must be retried before a cloud-only refresh.
       if (cloudError != null) _cloudBootstrapPending = true;
       return key;
-    } finally { _localWrites--; notifyListeners(); }
+    });
   }
 
   Future<void> _activateAccount({bool claimGuest = false}) async {
@@ -448,7 +494,6 @@ class AppController extends ChangeNotifier {
         settings = result.$2;
       }
       _committedWarrantyIds..clear()..addAll(items.map((e) => e.id));
-      _pendingCreationIds.clear();
       _cloudBootstrapPending = true;
       lastCloudSync = null;
       cloudError = null;
@@ -603,10 +648,10 @@ class AppController extends ChangeNotifier {
 
   Future<void> _syncForUser() async {
     if (!signedIn || !emailVerified || cloud == null || cloudSyncing) return;
-    cloudSyncing = true;
+    _cloudOperations++;
     notifyListeners();
-    try { await _syncForUserData(); }
-    finally { cloudSyncing = false; notifyListeners(); }
+    try { await _serialized(_syncForUserData); }
+    finally { _cloudOperations--; notifyListeners(); }
   }
 
   Future<void> _syncForUserData() async {
@@ -649,73 +694,105 @@ class AppController extends ChangeNotifier {
         cloudError = error.toString();
       }
     }
-    if (!settings.plan.hasCloud) {
-      notifyListeners();
-      return;
-    }
-    cloudSyncing = true;
+    if (!effectivePlan.hasCloud) return;
     cloudError = null;
-    notifyListeners();
     try {
       settings = settings.copyWith(email: user?.email ?? settings.email);
       await _flushPendingCloudDeletions();
-      final result = await cloud!.bootstrap(user!.uid, items, settings);
-      items = result.items;
-      settings = result.settings.copyWith(
-        email: user?.email ?? settings.email,
-        plan: _isPlusTester ? PlanTier.plus : result.settings.plan,
-      );
-      await storage.save(items, settings);
-      for (final item in items) { await notifications.scheduleFor(item, settings); }
-      _cloudBootstrapPending = false;
-      lastCloudSync = DateTime.now();
+      await _bootstrap(user!.uid);
     } catch (error) {
       cloudError = error.toString();
     }
   }
 
+  List<WarrantyItem> get _pendingItems {
+    final confirmed = settings.syncedWarrantyIds.toSet();
+    return items.where((item) => !confirmed.contains(item.id)).toList();
+  }
+
+  // Only send changes that were not previously acknowledged. A clean
+  // local cache must never override another device's edit or deletion.
+  Future<void> _bootstrap(String uid) async {
+    final result = await cloud!.bootstrap(uid, _pendingItems, settings);
+    await _acceptSnapshot(uid, result);
+  }
+
+  Future<void> _acceptSnapshot(String uid, CloudBootstrapResult result) async {
+    if (user?.uid != uid || !effectivePlan.hasCloud) return;
+    final old = {for (final item in items) item.id: item};
+    final updated = result.items.map((remote) {
+      final local = old.remove(remote.id);
+      // Keep device photo paths for the same revision when available.
+      if (local != null && local.syncRevision != null &&
+          local.syncRevision == remote.syncRevision &&
+          local.productType == remote.productType &&
+          [if (local.productPhoto != null) local.productPhoto!,
+            ...local.receiptPhotos, ...local.warrantyPhotos].every(photoExists)) {
+        return local;
+      }
+      return remote;
+    }).toList();
+    final next = result.settings.copyWith(
+      email: user?.email ?? settings.email,
+      plan: _isPlusTester ? PlanTier.plus : result.settings.plan,
+      syncedWarrantyIds: updated.map((item) => item.id).toList(),
+    );
+    await storage.save(updated, next);
+    items = updated;
+    settings = next;
+    _cloudBootstrapPending = false;
+    lastCloudSync = DateTime.now();
+    for (final id in old.keys) { await notifications.cancelFor(id); }
+    for (final item in items) { await notifications.scheduleFor(item, settings); }
+  }
+
   Future<void> refreshCloud() async {
-    if (!signedIn || !emailVerified || cloud == null || accountBusy || _localWrites > 0) return;
-    if (!settings.plan.hasCloud) {
+    if (!signedIn || !emailVerified || cloud == null || accountBusy ||
+        _localWrites > 0 || cloudSyncing || billingBusy) return;
+    if (!effectivePlan.hasCloud) {
       cloudError = 'Cloud sync is available on Basic and Plus plans.';
       notifyListeners();
       return;
     }
-    if (cloudSyncing) return;
-    cloudSyncing = true;
+    final uid = user!.uid;
+    final generation = _generation;
+    bool current() => user?.uid == uid && generation == _generation;
+    _cloudOperations++;
     cloudError = null;
     notifyListeners();
     try {
-      await _flushPendingCloudDeletions();
       final entitlement = await cloud!.getEntitlements();
-      settings = settings.copyWith(
-        plan: _isPlusTester ? PlanTier.plus : entitlement.plan,
-        smartScanCredits: entitlement.smartScanCredits,
-        planExpiresAt: entitlement.expiresAt,
-        clearPlanExpiry: entitlement.expiresAt == null,
-        paidExpiresAt: entitlement.paidExpiresAt,
-        referralPlusUntil: entitlement.referralPlusUntil,
-        nextBillingAt: entitlement.nextBillingAt,
-        updateSubscriptionDates: true,
-      );
-      final result = _cloudBootstrapPending
-          ? await cloud!.bootstrap(user!.uid, items, settings)
-          : await cloud!.refresh(user!.uid, settings);
-      items = result.items;
-      settings = result.settings.copyWith(
-        email: user?.email ?? settings.email,
-        plan: _isPlusTester ? PlanTier.plus : result.settings.plan,
-      );
-      await storage.save(items, settings);
-      for (final item in items) {
-        await notifications.scheduleFor(item, settings);
-      }
-      _cloudBootstrapPending = false;
-      lastCloudSync = DateTime.now();
+      final needsRemoteRead = await _serialized(() async {
+        if (!current()) return false;
+        final next = settings.copyWith(
+          plan: _isPlusTester ? PlanTier.plus : entitlement.plan,
+          smartScanCredits: entitlement.smartScanCredits,
+          planExpiresAt: entitlement.expiresAt,
+          clearPlanExpiry: entitlement.expiresAt == null,
+          paidExpiresAt: entitlement.paidExpiresAt,
+          referralPlusUntil: entitlement.referralPlusUntil,
+          nextBillingAt: entitlement.nextBillingAt,
+          updateSubscriptionDates: true,
+        );
+        await storage.save(items, next);
+        settings = next;
+        if (!effectivePlan.hasCloud) return false;
+        await _flushPendingCloudDeletions();
+        if (_cloudBootstrapPending || _pendingItems.isNotEmpty) {
+          await _bootstrap(uid);
+          return false;
+        }
+        return true;
+      });
+      if (!needsRemoteRead || !current()) return;
+      final result = await cloud!.refresh(uid, settings);
+      await _serialized(() async {
+        if (current()) await _acceptSnapshot(uid, result);
+      });
     } catch (error) {
-      cloudError = error.toString();
+      if (current()) cloudError = error.toString();
     } finally {
-      cloudSyncing = false;
+      _cloudOperations--;
       notifyListeners();
     }
   }
@@ -785,19 +862,19 @@ class AppController extends ChangeNotifier {
     if (!signedIn ||
         !emailVerified ||
         cloud == null ||
-        !settings.plan.hasCloud) {
+        !effectivePlan.hasCloud) {
       return;
     }
     try {
       cloudError = null;
-      cloudSyncing = true;
+      _cloudOperations++;
       notifyListeners();
       await action();
       lastCloudSync = DateTime.now();
     } catch (error) {
       cloudError = error.toString();
     } finally {
-      cloudSyncing = false;
+      _cloudOperations--;
       notifyListeners();
     }
   }

@@ -3,7 +3,7 @@ name: Android release APK and AAB
 on:
   workflow_dispatch:
   push:
-    branches: [main, feature/warrantycave-next-update, feature/individual-reminders-dark-mode, feature/plan-item-edit-access, feature/admob-release-readiness, feature/compact-ui-polish, feature/play-updates-adaptive-banner, feature/meta-install-compact-account, release/1.0.31-inline-ads, release/1.0.32-rate-app, release/1.0.33-analytics-review, release/1.0.43-dark-picker, release/1.0.44-annual-pricing]
+    branches: [main, feature/warrantycave-next-update, feature/individual-reminders-dark-mode, feature/plan-item-edit-access, feature/admob-release-readiness, feature/compact-ui-polish, feature/play-updates-adaptive-banner, feature/meta-install-compact-account, release/1.0.31-inline-ads, release/1.0.32-rate-app, release/1.0.33-analytics-review, release/1.0.43-dark-picker, release/1.0.44-annual-pricing, release/1.0.45-sync]
 
 permissions:
   contents: write # Allows an unpublished draft delivery if Actions storage is full.
@@ -49,6 +49,8 @@ jobs:
       - name: Analyze changed UI
         run: flutter analyze --no-fatal-infos --no-fatal-warnings lib/domain/category_entry.dart lib/domain/category_catalog.dart lib/l10n/category_translations.dart lib/presentation/screens/categories_screen.dart lib/presentation/screens/add_warranty_screen.dart lib/presentation/screens/item_detail_screen.dart test/categories_test.dart test/categories_ui_test.dart test/product_type_modal_test.dart test/warranty_details_ui_test.dart test/guest_accounts_test.dart lib/main.dart lib/data/account_local_store.dart lib/presentation/screens/auth_screen.dart lib/presentation/screens/upgrade_screen.dart test/account_local_store_test.dart test/guest_accounts_test.dart lib/data/firebase_services.dart lib/presentation/app_controller.dart lib/data/usage_analytics.dart lib/data/play_review.dart lib/presentation/release_engagement_host.dart lib/data/play_updates.dart lib/data/ad_service.dart lib/presentation/play_update_widgets.dart lib/presentation/compact_header.dart lib/presentation/widgets.dart lib/presentation/main_shell.dart lib/presentation/screens/home_screen.dart lib/presentation/screens/items_screen.dart lib/presentation/screens/reminders_screen.dart lib/presentation/screens/settings_screen.dart
       - name: Tests
+        env:
+          TZ: Europe/Skopje
         run: |
           flutter test
           cd functions && npm ci && npm test
@@ -95,11 +97,20 @@ jobs:
           sha256sum build/app/outputs/flutter-apk/app-debug.apk build/app/outputs/flutter-apk/app-release.apk build/app/outputs/bundle/release/app-release.aab build/app/outputs/mapping/release/mapping.txt > build/app/outputs/bundle/release/checksums.txt
           keytool -printcert -jarfile build/app/outputs/bundle/release/app-release.aab > build/app/outputs/bundle/release/signing-certificate.txt
           grep -q "5D:B2:2B:66:1B:0B:1D:40:15:4F:4C:9D:F6:E3:20:8A:DC:B8:D1:99:AB:F0:FC:13:9A:4F:D4:20:65:2D:02:31" build/app/outputs/bundle/release/signing-certificate.txt
+      - name: Save signed bundle separately for testers
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: WarrantyCave-1.0.45-56-AAB
+          path: build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
       - uses: actions/upload-artifact@v4
         id: artifacts
         continue-on-error: true
         with:
-          name: WarrantyCave-1.0.44-build-55-annual-pricing
+          name: WarrantyCave-1.0.45-build-56-sync
           path: |
             build/app/outputs/flutter-apk/app-debug.apk
             build/app/outputs/flutter-apk/app-release.apk
@@ -111,7 +122,7 @@ jobs:
             build/app/outputs/bundle/release/release-resources.txt
             build/app/outputs/mapping/release/
             test/captures/*.png
-            docs/releases/1.0.44-annual-pricing.md
+            docs/releases/1.0.45-sync.md
             pubspec.lock
             build/app/test-results/testDebugUnitTest/*.xml
           if-no-files-found: error
@@ -121,7 +132,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          zip -q -r WarrantyCave-1.0.44-55-annual-pricing.zip build/app/outputs/flutter-apk/app-release.apk build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/signing-certificate.txt build/app/outputs/bundle/release/checksums.txt build/app/outputs/mapping/release build/app/test-results/testDebugUnitTest test/captures docs/releases/1.0.44-annual-pricing.md pubspec.lock
-          gh release create "closed-1.0.44-55-${{ github.run_id }}" WarrantyCave-1.0.44-55-annual-pricing.zip --draft --target "$GITHUB_SHA" --title "WarrantyCave 1.0.44 (55) — unpublished Closed candidate" --notes "Owner authorized only the annual price disclosure and Closed testing. This unpublished GitHub draft only retains build artifacts; Google Play submission is performed separately."
+          zip -q -r WarrantyCave-1.0.45-56-sync.zip build/app/outputs/flutter-apk/app-release.apk build/app/outputs/bundle/release/app-release.aab build/app/outputs/bundle/release/signing-certificate.txt build/app/outputs/bundle/release/checksums.txt build/app/outputs/mapping/release build/app/test-results/testDebugUnitTest test/captures docs/releases/1.0.45-sync.md pubspec.lock
+          gh release create "closed-1.0.45-56-${{ github.run_id }}" WarrantyCave-1.0.45-56-sync.zip --draft --target "$GITHUB_SHA" --title "WarrantyCave 1.0.45 (56) — unpublished Closed candidate" --notes "This unpublished GitHub draft only retains build artifacts; Google Play submission is performed separately."
 
 

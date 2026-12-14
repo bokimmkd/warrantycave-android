@@ -13,6 +13,7 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import 'package:http/http.dart' as http;
+import 'package:uuid/uuid.dart';
 
 import '../domain/models.dart';
 import 'services.dart';
@@ -163,7 +164,9 @@ class FirebaseCloudService {
   final FirebaseFirestore _firestore;
   final http.Client _http;
 
-  String get _bucket => Firebase.app().options.storageBucket!;
+  late final _photos = CloudPhotoStorage(
+    _http, Firebase.app().options.storageBucket!, _authHeaders,
+  );
 
   DocumentReference<Map<String, dynamic>> _profile(String uid) =>
       _firestore.collection('users').doc(uid);
@@ -274,7 +277,7 @@ class FirebaseCloudService {
     // never replace cloud records with only the guest's local records.
     final snapshots = await Future.wait<Object>([
       _profile(uid).get(),
-      _items(uid).orderBy('createdAt', descending: true).get(),
+      _items(uid).orderBy('createdAt', descending: true).get(const GetOptions(source: Source.server)),
     ]);
     final profileSnapshot = snapshots[0] as DocumentSnapshot<Map<String, dynamic>>;
     var mergedSettings = localSettings;
@@ -320,7 +323,8 @@ class FirebaseCloudService {
     await saveProfile(uid, mergedSettings);
     final remoteById = {for (final item in downloaded) item.id: item};
     if (ownsLocalData) {
-      for (final item in merged) {
+      final pending = localItems.map((item) => item.id).toSet();
+      for (final item in merged.where((item) => pending.contains(item.id))) {
         if (!localSettings.pendingCloudDeletionIds.contains(item.id) &&
             warrantyNeedsUpload(item, remoteById[item.id])) {
           await saveItem(uid, item);
@@ -361,7 +365,7 @@ class FirebaseCloudService {
     );
     final remote = await _items(uid)
         .orderBy('createdAt', descending: true)
-        .get();
+        .get(const GetOptions(source: Source.server));
     return CloudBootstrapResult(
       remote.docs.map((doc) => normalizeItemCategory(WarrantyItem.fromJson(doc.data()), mergedSettings)).toList(),
       mergedSettings,
@@ -414,21 +418,21 @@ class FirebaseCloudService {
   }
 
   Future<void> saveItem(String uid, WarrantyItem item) async {
-    final previous = (await _items(uid).doc(item.id).get()).data();
-    final productPhoto = await _syncPhoto(
+    final document = _items(uid).doc(item.id);
+    final previous = (await document.get(const GetOptions(source: Source.server))).data();
+    final productPhoto = await _photos.syncPhoto(
       uid: uid,
       itemId: item.id,
       kind: 'product',
-      index: 0,
       path: item.productPhoto,
     );
-    final receiptPhotos = await _syncPhotos(
+    final receiptPhotos = await _photos.syncPhotos(
       uid,
       item.id,
       'receipts',
       item.receiptPhotos,
     );
-    final warrantyPhotos = await _syncPhotos(
+    final warrantyPhotos = await _photos.syncPhotos(
       uid,
       item.id,
       'warranty',
@@ -441,128 +445,42 @@ class FirebaseCloudService {
       ...warrantyPhotos,
     };
     final currentPaths = currentUrls
-        .map(_storagePath)
+        .map(_photos.storagePath)
         .whereType<String>()
         .toSet();
-    for (final oldUrl in _remotePhotoUrls(previous)) {
-      final oldPath = _storagePath(oldUrl);
-      if (oldPath != null && !currentPaths.contains(oldPath)) {
-        await _deleteObject(oldPath);
-      }
-    }
-
     final json = item.toJson()
       ..['productPhoto'] = productPhoto
       ..['receiptPhotos'] = receiptPhotos
       ..['warrantyPhotos'] = warrantyPhotos
       ..['updatedAt'] = FieldValue.serverTimestamp();
-    await _items(uid).doc(item.id).set(json);
-  }
-
-  Future<List<String>> _syncPhotos(
-    String uid,
-    String itemId,
-    String kind,
-    List<String> paths,
-  ) async {
-    final result = <String>[];
-    for (final entry in paths.indexed) {
-      final url = await _syncPhoto(
-        uid: uid,
-        itemId: itemId,
-        kind: kind,
-        index: entry.$1,
-        path: entry.$2,
-      );
-      if (url != null) result.add(url);
-    }
-    return result;
-  }
-
-  Future<String?> _syncPhoto({
-    required String uid,
-    required String itemId,
-    required String kind,
-    required int index,
-    required String? path,
-  }) async {
-    if (path == null || path.isEmpty) return null;
-    if (_isRemote(path)) return path;
-    final file = File(path);
-    if (!await file.exists()) return null;
-    final extension = _safeExtension(path);
-    final objectPath = 'users/$uid/items/$itemId/$kind/$index$extension';
-    final uri = Uri.https(
-      'firebasestorage.googleapis.com',
-      '/v0/b/$_bucket/o',
-      {'uploadType': 'media', 'name': objectPath},
-    );
-    final response = await _http.post(
-      uri,
-      headers: await _authHeaders(contentType: _contentType(extension)),
-      body: await file.readAsBytes(),
-    );
-    _ensureSuccess(response, 'upload-failed');
-    final metadata = jsonDecode(response.body) as Map<String, dynamic>;
-    final tokens = (metadata['downloadTokens'] as String? ?? '')
-        .split(',')
-        .where((token) => token.isNotEmpty)
-        .toList();
-    if (tokens.isEmpty) {
-      throw StateError('Cloud upload completed without a download token.');
-    }
-    final downloadUri = Uri.parse(
-      'https://firebasestorage.googleapis.com/v0/b/$_bucket/o/'
-      '${Uri.encodeComponent(objectPath)}',
-    );
-    return downloadUri
-        .replace(queryParameters: {'alt': 'media', 'token': tokens.first})
-        .toString();
-  }
-
-  bool _isRemote(String value) =>
-      value.startsWith('https://') || value.startsWith('gs://');
-
-  String _safeExtension(String path) {
-    final dot = path.lastIndexOf('.');
-    if (dot < 0) return '.jpg';
-    final extension = path.substring(dot).toLowerCase();
-    return const {'.jpg', '.jpeg', '.png', '.webp'}.contains(extension)
-        ? extension
-        : '.jpg';
-  }
-
-  String _contentType(String extension) => switch (extension) {
-    '.png' => 'image/png',
-    '.webp' => 'image/webp',
-    _ => 'image/jpeg',
-  };
-
-  String? _storagePath(String url) {
-    try {
-      final repaired = url.replaceAllMapped(
-        RegExp(r'%25([0-9A-Fa-f]{2})'),
-        (match) => '%${match.group(1)}',
-      );
-      final uri = Uri.parse(repaired);
-      if (uri.scheme == 'gs') {
-        return uri.pathSegments.join('/');
+    // Do not remove working attachments until the document points to the
+    // new ones. Reject a competing write during the upload.
+    await _firestore.runTransaction<void>((transaction) async {
+      final latest = (await transaction.get(document)).data();
+      if ((latest == null) != (previous == null) ||
+          latest?['updatedAt'] != previous?['updatedAt'] ||
+          latest?['syncRevision'] != previous?['syncRevision']) {
+        throw StateError('cloud-item-changed');
       }
-      final marker = uri.pathSegments.indexOf('o');
-      if (marker < 0 || marker + 1 >= uri.pathSegments.length) return null;
-      return uri.pathSegments.sublist(marker + 1).join('/');
-    } catch (_) {
-      return null;
+      transaction.set(document, json);
+    });
+    for (final oldUrl in _remotePhotoUrls(previous)) {
+      final oldPath = _photos.storagePath(oldUrl);
+      if (oldPath != null && oldPath.startsWith('users/$uid/items/${item.id}/') &&
+          !currentPaths.contains(oldPath)) {
+        try { await _photos.deleteObject(oldPath); }
+        catch (_) { /* Never report an acknowledged write as a failed upload. */ }
+      }
     }
   }
 
   Iterable<String> _remotePhotoUrls(Map<String, dynamic>? json) sync* {
     if (json == null) return;
     final product = json['productPhoto'];
-    if (product is String && _isRemote(product)) yield product;
+    if (product is String && _photos.isRemote(product)) yield product;
     for (final key in ['receiptPhotos', 'warrantyPhotos']) {
       for (final value in json[key] as List? ?? const []) {
-        if (value is String && _isRemote(value)) yield value;
+        if (value is String && _photos.isRemote(value)) yield value;
       }
     }
   }
@@ -575,10 +493,10 @@ class FirebaseCloudService {
     // live record that gets downloaded again.
     await document.delete();
     for (final url in _remotePhotoUrls(data)) {
-      final path = _storagePath(url);
+      final path = _photos.storagePath(url);
       if (path != null) {
         try {
-          await _deleteObject(path);
+          await _photos.deleteObject(path);
         } catch (_) {
           // An orphaned image is preferable to resurrecting the warranty.
           // It can be cleaned up later without blocking record deletion.
@@ -591,8 +509,8 @@ class FirebaseCloudService {
     final snapshot = await _items(uid).get();
     for (final document in snapshot.docs) {
       for (final url in _remotePhotoUrls(document.data())) {
-        final path = _storagePath(url);
-        if (path != null) await _deleteObject(path);
+        final path = _photos.storagePath(url);
+        if (path != null) await _photos.deleteObject(path);
       }
     }
     var batch = _firestore.batch();
@@ -621,24 +539,7 @@ class FirebaseCloudService {
     };
   }
 
-  Future<void> _deleteObject(String objectPath) async {
-    final uri = Uri.https(
-      'firebasestorage.googleapis.com',
-      '/v0/b/$_bucket/o/${Uri.encodeComponent(objectPath)}',
-    );
-    final response = await _http.delete(uri, headers: await _authHeaders());
-    if (response.statusCode == 404) return;
-    _ensureSuccess(response, 'delete-failed');
-  }
 
-  void _ensureSuccess(http.Response response, String operation) {
-    if (response.statusCode >= 200 && response.statusCode < 300) return;
-    throw FirebaseException(
-      plugin: 'firebase_storage',
-      code: operation,
-      message: 'Cloud Storage returned ${response.statusCode}.',
-    );
-  }
 }
 
 /// Stable IDs keep local edits authoritative and avoid duplicating remote items.
@@ -653,4 +554,129 @@ List<WarrantyItem> mergeAccountWarranties(List<WarrantyItem> local,
     for (final item in local) item.id: item};
   for (final id in deleted) { result.remove(id); }
   return result.values.toList()..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+}
+
+
+/// Only the HTTP transport is needed to test attachment identity and cleanup.
+class CloudPhotoStorage {
+  CloudPhotoStorage(this._http, this._bucket, this._authHeaders);
+  final http.Client _http;
+  final String _bucket;
+  final Future<Map<String, String>> Function({String? contentType}) _authHeaders;
+
+  Future<List<String>> syncPhotos(
+    String uid,
+    String itemId,
+    String kind,
+    List<String> paths,
+  ) async {
+    final result = <String>[];
+    for (final path in paths) {
+      final url = await syncPhoto(
+        uid: uid,
+        itemId: itemId,
+        kind: kind,
+        path: path,
+      );
+      if (url != null) result.add(url);
+    }
+    return result;
+  }
+
+  Future<String?> syncPhoto({
+    required String uid,
+    required String itemId,
+    required String kind,
+    required String? path,
+  }) async {
+    if (path == null || path.isEmpty) return null;
+    if (isRemote(path)) return path;
+    final file = File(path);
+    if (!await file.exists()) throw StateError('missing-local-photo');
+    final extension = _safeExtension(path);
+    // A retained URL may occupy any old index after removing a photo.
+    final key = const Uuid().v4();
+    final objectPath = 'users/$uid/items/$itemId/$kind/$key$extension';
+    final uri = Uri.https(
+      'firebasestorage.googleapis.com',
+      '/v0/b/$_bucket/o',
+      {'uploadType': 'media', 'name': objectPath},
+    );
+    final response = await _http.post(
+      uri,
+      headers: await _authHeaders(contentType: _contentType(extension)),
+      body: await file.readAsBytes(),
+    );
+    _ensureSuccess(response, 'upload-failed');
+    final metadata = jsonDecode(response.body) as Map<String, dynamic>;
+    final tokens = (metadata['downloadTokens'] as String? ?? '')
+        .split(',')
+        .where((token) => token.isNotEmpty)
+        .toList();
+    if (tokens.isEmpty) {
+      throw StateError('Cloud upload completed without a download token.');
+    }
+    final downloadUri = Uri.parse(
+      'https://firebasestorage.googleapis.com/v0/b/$_bucket/o/'
+      '${Uri.encodeComponent(objectPath)}',
+    );
+    return downloadUri
+        .replace(queryParameters: {'alt': 'media', 'token': tokens.first})
+        .toString();
+  }
+
+  bool isRemote(String value) =>
+      value.startsWith('https://') || value.startsWith('gs://');
+
+  String _safeExtension(String path) {
+    final dot = path.lastIndexOf('.');
+    if (dot < 0) return '.jpg';
+    final extension = path.substring(dot).toLowerCase();
+    return const {'.jpg', '.jpeg', '.png', '.webp'}.contains(extension)
+        ? extension
+        : '.jpg';
+  }
+
+  String _contentType(String extension) => switch (extension) {
+    '.png' => 'image/png',
+    '.webp' => 'image/webp',
+    _ => 'image/jpeg',
+  };
+
+  String? storagePath(String url) {
+    try {
+      final repaired = url.replaceAllMapped(
+        RegExp(r'%25([0-9A-Fa-f]{2})'),
+        (match) => '%${match.group(1)}',
+      );
+      final uri = Uri.parse(repaired);
+      if (uri.scheme == 'gs') {
+        return uri.pathSegments.join('/');
+      }
+      final marker = uri.pathSegments.indexOf('o');
+      if (marker < 0 || marker + 1 >= uri.pathSegments.length) return null;
+      return uri.pathSegments.sublist(marker + 1).join('/');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> deleteObject(String objectPath) async {
+    final uri = Uri(
+      scheme: 'https', host: 'firebasestorage.googleapis.com',
+      pathSegments: ['v0', 'b', _bucket, 'o', objectPath],
+    );
+    final response = await _http.delete(uri, headers: await _authHeaders());
+    if (response.statusCode == 404) return;
+    _ensureSuccess(response, 'delete-failed');
+  }
+
+  void _ensureSuccess(http.Response response, String operation) {
+    if (response.statusCode >= 200 && response.statusCode < 300) return;
+    throw FirebaseException(
+      plugin: 'firebase_storage',
+      code: operation,
+      message: 'Cloud Storage returned ${response.statusCode}.',
+    );
+  }
 }

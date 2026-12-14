@@ -170,9 +170,8 @@ class LocalNotificationService implements NotificationService {
     final reminders = item.effectiveReminderDays(settings);
     var slot = 0;
     for (final days in const [60, 30, 7, 0]) {
-      final date = dateOnly(
-        item.expiryDate,
-      ).subtract(Duration(days: days));
+      final expiry = item.expiryDate;
+      final date = DateTime.utc(expiry.year, expiry.month, expiry.day - days);
       final scheduled = tz.TZDateTime(
         tz.local,
         date.year,

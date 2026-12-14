@@ -1,24 +1,25 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() { return request.auth != null; }
-    function owns(uid) { return signedIn() && request.auth.uid == uid; }
+    function owns(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    // Shared by create and update. Entitlements and rewards are server-managed.
+    function profileFields() {
+      return [
+        'firstName', 'lastName', 'phone', 'defaultCurrency', 'languageCode',
+        'referralCode', 'pendingReferralCode', 'updatedAt', 'categories'
+      ];
+    }
 
     match /users/{uid} {
       allow read: if owns(uid);
       allow create: if owns(uid)
-        && !request.resource.data.keys().hasAny([
-          'plan', 'planExpiresAt', 'promotionalBasicUntil',
-          'smartScanCredits', 'entitlementSource', 'referralPlusUntil',
-          'referralRewardCount', 'lastReferralRewardedAt',
-          'referralInviterUid', 'referralRewardedAt'
-        ]);
+        && request.resource.data.keys().hasOnly(profileFields());
       allow update: if owns(uid)
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'firstName', 'lastName', 'phone', 'defaultCurrency', 'languageCode',
-          'referralCode', 'pendingReferralCode',
-          'updatedAt', 'cloudOwnerUid', 'categories'
-        ]);
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(profileFields());
+      // Both mobile apps delete the profile as part of account deletion.
       allow delete: if owns(uid);
 
       match /items/{itemId} {
@@ -26,16 +27,6 @@ service cloud.firestore {
       }
     }
 
-    match /founderCodes/{codeHash} {
-      allow read, write: if false;
-    }
-
-    match /referralCodes/{code} {
-      allow read, write: if false;
-    }
-
-    match /playPurchaseTokens/{tokenHash} {
-      allow read, write: if false;
-    }
+    // All other documents, including purchase tokens, are server-only.
   }
 }

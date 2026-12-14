@@ -1,0 +1,9 @@
+{
+  "name": "warrantycave-rules-tests",
+  "private": true,
+  "scripts": { "test": "node --test profile.test.mjs" },
+  "devDependencies": {
+    "@firebase/rules-unit-testing": "5.0.2",
+    "firebase": "12.19.0"
+  }
+}
